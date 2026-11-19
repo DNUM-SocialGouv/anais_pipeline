@@ -14,6 +14,12 @@ from pipeline.utils.csv_management import csv_pipeline
 # === Logger du module ===
 logger = logging.getLogger(__name__)
 
+
+def _sql_literal(value: str) -> str:
+    """Échappe une chaine pour l'utiliser comme littéral SQL entre quotes simples."""
+    return str(value).replace("'", "''")
+
+
 # Classe DuckDBPipeline qui gère les actions relatives à une database duckdb
 class DuckDBPipeline(DataBasePipeline):
     def __init__(
@@ -244,6 +250,51 @@ class DuckDBPipeline(DataBasePipeline):
             WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
         """).fetchone()[0]
         return result == 0
+
+    def copy_tables_from_staging(self, staging_db_path: str, tables: dict[str, str]):
+        """
+        Copie des tables de la base DuckDB Staging vers la base courante.
+        Les tables cibles sont recréées à chaque appel pour refléter les dernières données.
+
+        Parameters
+        ----------
+        staging_db_path : str
+            Chemin de la base DuckDB Staging.
+        tables : dict[str, str]
+            Tables à copier : {nom dans Staging: nom dans la base courante}.
+        """
+        self.conn.execute(
+            f"ATTACH '{_sql_literal(staging_db_path)}' AS staging_src (READ_ONLY)"
+        )
+        try:
+            for staging_table, target_table in tables.items():
+                self.conn.execute(
+                    f"CREATE OR REPLACE TABLE {target_table} AS "
+                    f"SELECT * FROM staging_src.{staging_table}"
+                )
+                logger.info(
+                    f"✅ Table Staging '{staging_table}' copiée vers '{target_table}'."
+                )
+        finally:
+            self.conn.execute("DETACH staging_src")
+
+    def export_view_to_csv(self, view_name: str, output_path: str):
+        """
+        Exporte une vue (ou table) vers un csv via COPY DuckDB (en-tête, délimiteur ';').
+
+        Parameters
+        ----------
+        view_name : str
+            Nom de la vue à exporter.
+        output_path : str
+            Chemin du fichier csv produit.
+        """
+        os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+        self.conn.execute(
+            f"COPY (SELECT * FROM {view_name}) TO '{_sql_literal(output_path)}' "
+            "WITH (HEADER TRUE, DELIMITER ';')"
+        )
+        logger.info(f"✅ Export réussi : {view_name} → {output_path}")
 
     def fetch_df(self, table_name: str) -> pd.DataFrame:
         """

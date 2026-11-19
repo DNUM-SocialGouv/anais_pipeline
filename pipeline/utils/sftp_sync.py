@@ -17,23 +17,58 @@ from pipeline.utils.logging_management import configure_logging
 # === Logger du module ===
 logger = logging.getLogger(__name__)
 
+def _first_env(*names: str) -> str | None:
+    """Renvoie la première variable d'environnement non vide parmi `names`."""
+    for name in names:
+        value = os.getenv(name)
+        if value:
+            return value
+    return None
+
+
 # Classe SFTPSync
 class SFTPSync:
     def __init__(self, download_folder: str):
-        """Connexion au SFTP pour la récupération et l'upload de fichier."""
+        """
+        Connexion au SFTP pour la récupération et l'upload de fichier.
+
+        Variables d'environnement (.env) :
+            - SFTP_HOST, SFTP_PORT (2222 par défaut), SFTP_USERNAME
+            - Authentification par clé : SFTP_PRIVATE_KEY_PATH (ou SFTP_PRIVATE_KEY)
+              et éventuellement SFTP_PRIVATE_KEY_PASSPHRASE (ou SFTP_KEY_PASSPHRASE)
+            - Authentification par mot de passe : SFTP_PASSWORD
+        La clé privée est prioritaire sur le mot de passe.
+        """
         load_dotenv()
         self.host = os.getenv("SFTP_HOST")
-        self.port = int(os.getenv("SFTP_PORT"))
+        self.port = int(os.getenv("SFTP_PORT") or 2222)
         self.username = os.getenv("SFTP_USERNAME")
-        self.password = os.getenv("SFTP_PASSWORD")
+        self.password = os.getenv("SFTP_PASSWORD") or None
         self.download_folder = download_folder  # from metadata.yml
-        self.private_key = os.getenv("SFTP_PRIVATE_KEY")
-        self.private_key_passphrase = os.getenv("SFTP_KEY_PASSPHRASE") or None
+        private_key = _first_env("SFTP_PRIVATE_KEY_PATH", "SFTP_PRIVATE_KEY")
+        self.private_key = os.path.expanduser(private_key) if private_key else None
+        self.private_key_passphrase = _first_env(
+            "SFTP_PRIVATE_KEY_PASSPHRASE", "SFTP_KEY_PASSPHRASE"
+        )
 
         os.makedirs(self.download_folder, exist_ok=True)
 
     def connect(self):
-        """Initialisation de la connexion SFTP."""
+        """Initialisation de la connexion SFTP (clé privée si fournie, sinon mot de passe)."""
+        missing = [
+            name
+            for name, value in (("SFTP_HOST", self.host), ("SFTP_USERNAME", self.username))
+            if not value
+        ]
+        if not (self.private_key or self.password):
+            missing.append("SFTP_PRIVATE_KEY_PATH ou SFTP_PASSWORD")
+        if missing:
+            raise RuntimeError(
+                f"Configuration SFTP incomplète, variable(s) manquante(s) : {', '.join(missing)}"
+            )
+        if self.private_key and not os.path.exists(self.private_key):
+            raise FileNotFoundError(f"Clé privée SFTP introuvable : {self.private_key}")
+
         try:
             self.client = SSHClient()
 
@@ -41,19 +76,22 @@ class SFTPSync:
             # En production, il est préférable d'utiliser load_system_host_keys().
             self.client.set_missing_host_key_policy(AutoAddPolicy())
 
+            # Paramiko détecte lui-même le type de clé (RSA, Ed25519, ECDSA).
             self.client.connect(
                 hostname=self.host,
                 port=self.port,
                 username=self.username,
                 key_filename=self.private_key,
                 passphrase=self.private_key_passphrase,
+                password=None if self.private_key else self.password,
                 look_for_keys=False,
                 allow_agent=False,
             )
 
             self.sftp = self.client.open_sftp()
 
-            logger.info("Connexion SFTP établie.")
+            auth = "clé privée" if self.private_key else "mot de passe"
+            logger.info(f"Connexion SFTP établie ({auth}).")
 
         except Exception as e:
             logger.error(f"Erreur de connexion SFTP : {e}")
@@ -79,7 +117,9 @@ class SFTPSync:
         except IOError:
             return False
 
-    def get_latest_file(self, remote_dir: str, keyword: str) -> SFTPAttributes | None:
+    def get_latest_file(
+        self, remote_dir: str, keyword: str, suffix: str | None = None
+    ) -> SFTPAttributes | None:
         """
         Sur le SFTP, récupère le fichier le plus récent contenant la chaine de caractère définie.
 
@@ -89,6 +129,9 @@ class SFTPSync:
             Répertoire du fichier à trouver sur le SFTP.
         keyword : str
             Chaine de caractère présente dans le nom du fichier.
+        suffix : str | None, optional
+            Extension obligatoire du fichier (ex: ".gpg", ".csv").
+            Si None, tous les fichiers sauf les ".gpg" sont acceptés.
 
         Returns
         -------
@@ -97,16 +140,13 @@ class SFTPSync:
         """
         try:
             files = self.sftp.listdir_attr(remote_dir)
-            matching_files = [
-                f
-                for f in files
-                if keyword in f.filename and not f.filename.endswith((".gpg"))
-            ]
-            if "DIAMANT" in remote_dir:
+            if suffix:
                 matching_files = [
-                    f
-                    for f in files
-                    if keyword in f.filename and not f.filename.endswith((".gpg"))
+                    f for f in files if keyword in f.filename and f.filename.endswith(suffix)
+                ]
+            else:
+                matching_files = [
+                    f for f in files if keyword in f.filename and not f.filename.endswith(".gpg")
                 ]
             if not matching_files:
                 logger.warning(
@@ -160,7 +200,7 @@ class SFTPSync:
             logger.error(f"Impossible de résoudre <last_date> dans {remote_dir} : {e}")
             raise
 
-    def download_file(self, remote_dir: str, local_path: str):
+    def download_file(self, remote_dir: str, local_path: str, strict: bool = False):
         """
         Récupère un fichier spécifié depuis le SFTP vers le répertoire local.
 
@@ -170,17 +210,23 @@ class SFTPSync:
             Répertoire du fichier à récupérer sur le SFTP.
         local_path : str
             Répertoire local.
+        strict : bool, optional
+            Lève l'exception en cas d'échec au lieu de la journaliser, by default False.
         """
         try:
             self.sftp.get(remote_dir, local_path)
             logger.info(f"Téléchargé : {remote_dir} → {local_path}")
         except Exception as e:
             logger.error(f"Échec du téléchargement {remote_dir} : {e}")
+            if strict:
+                raise
 
-    def download_all(self, files_list: list[dict[str, str]]):
+    def download_all(
+        self, files_list: list[dict[str, str]], strict: bool = False
+    ) -> dict[str, str]:
         """
         Téléchargement de tous les fichiers indiqués dans files_list, depuis le SFTP.
-        Les fichiers sont enregistrés sous format csv dans un fichier local.
+        Les fichiers sont enregistrés dans le répertoire local sous le nom indiqué.
 
         Parameters
         ----------
@@ -188,24 +234,41 @@ class SFTPSync:
             Listes des fichiers à télécharger contenant :
              - path : répertoire dans lequel trouver le fichier
              - keyword : chaine de caractère à trouver dans le nom du fichier
-             - file : nom du fichier csv en sortie
+             - file : nom du fichier en sortie
+             - suffix (optionnel) : extension obligatoire du fichier distant (ex: ".gpg")
+        strict : bool, optional
+            Si True, un fichier introuvable ou un téléchargement en échec lève une erreur
+            (utile pour les relances automatiques), by default False.
+
+        Returns
+        -------
+        dict[str, str]
+            Correspondance {nom de fichier local: nom du fichier source sur le SFTP}.
         """
         self.connect()
-        files_to_download = [
-            (item["path"], item["keyword"], item["file"]) for item in files_list
-        ]
+        source_filenames: dict[str, str] = {}
 
-        # Boucle parcourant chaque fichier à télécharger
-        for remote_dir, keyword, local_filename in files_to_download:
-            remote_dir = self.resolve_last_date_directory(remote_dir)
+        try:
+            # Boucle parcourant chaque fichier à télécharger
+            for item in files_list:
+                keyword = item["keyword"]
+                local_filename = item["file"]
+                remote_dir = self.resolve_last_date_directory(item["path"])
 
-            logger.info(
-                f"Recherche du fichier contenant '{keyword}' dans {remote_dir}"
-            )
-            latest_file = self.get_latest_file(remote_dir, keyword)
+                logger.info(
+                    f"Recherche du fichier contenant '{keyword}' dans {remote_dir}"
+                )
+                latest_file = self.get_latest_file(remote_dir, keyword, item.get("suffix"))
 
-            if latest_file:
-                remote_path = os.path.join(remote_dir, latest_file.filename)
+                if not latest_file:
+                    if strict:
+                        raise FileNotFoundError(
+                            f"Aucun fichier trouvé pour keyword={keyword} "
+                            f"suffix={item.get('suffix')} dans {remote_dir}"
+                        )
+                    continue
+
+                remote_path = posixpath.join(remote_dir, latest_file.filename)
                 mod_time = datetime.datetime.fromtimestamp(latest_file.st_mtime)
                 local_path = os.path.join(self.download_folder, local_filename)
                 logger.info(
@@ -215,15 +278,27 @@ class SFTPSync:
                 # Gestion des fichiers au format excel (DIAMANT)
                 if ".xlsx" in latest_file.filename:
                     local_xlsx_path = local_path.replace(".csv", ".xlsx")
-                    self.download_file(remote_path, local_xlsx_path)
+                    self.download_file(remote_path, local_xlsx_path, strict)
                     TransformExcel(local_xlsx_path, local_path)
-                # Autres fichiers au format csv
+                # Autres fichiers (csv, gpg)
                 else:
-                    self.download_file(remote_path, local_path)
-        self.close()
+                    self.download_file(remote_path, local_path, strict)
+
+                source_filenames[local_filename] = latest_file.filename
+        finally:
+            self.close()
+
+        return source_filenames
 
     def upload_file_to_sftp(
-        self, views_to_export: dict, output_dir: str, remote_dir: str, date: str
+        self,
+        views_to_export: dict,
+        output_dir: str,
+        remote_dir: str,
+        date: str | None = None,
+        generated_filenames: dict[str, str] | None = None,
+        dry_run: bool = False,
+        strict: bool = False,
     ):
         """
         Exporte les vues enregistrées en csv du répertoire local au répertoire distant.
@@ -231,36 +306,61 @@ class SFTPSync:
         Parameters
         ----------
         views_to_export : dict
-            Liste des vues à upload.
+            Vues à upload : {nom de la vue: nom du csv}.
         output_dir : str
             Répertoire dans lequels trouver les fichiers csv.
         remote_dir : str
             Répertoire sur le SFTP où upload les fichiers.
-        date : str
-            Date présente dans le nom des fichiers à exporter.
+        date : str | None, optional
+            Date présente dans le nom des fichiers à exporter (nommage 'sa_<csv>_<date>.csv').
+        generated_filenames : dict[str, str] | None, optional
+            Noms de fichiers déjà générés par vue ({nom de la vue: nom du fichier}).
+            Prioritaire sur le nommage par défaut.
+        dry_run : bool, optional
+            Simule l'upload sans déposer les fichiers, by default False.
+        strict : bool, optional
+            Lève une erreur si au moins un fichier n'a pas pu être déposé, by default False.
         """
+        generated_filenames = generated_filenames or {}
+        file_names = [
+            generated_filenames.get(view_name) or f"sa_{csv_name}_{date}.csv"
+            for view_name, csv_name in views_to_export.items()
+        ]
+
         self.connect()
-        if not self.sftp_dir_exists(remote_dir):
-            logger.error(f"❌ Répertoire SFTP inexistant : {remote_dir}")
-            self.close()
-            return
+        failures: list[str] = []
+        try:
+            if not self.sftp_dir_exists(remote_dir):
+                logger.error(f"❌ Répertoire SFTP inexistant : {remote_dir}")
+                if strict:
+                    raise FileNotFoundError(f"Répertoire SFTP inexistant : {remote_dir}")
+                return
 
-        for csv_name in views_to_export.values():
-            # Récupère le nom du fichier csv
-            file_name = f"sa_{csv_name}_{date}.csv"
-            local_path = os.path.join(output_dir, file_name)
-            remote_path = os.path.join(remote_dir, file_name)
+            for file_name in file_names:
+                local_path = os.path.join(output_dir, file_name)
+                remote_path = posixpath.join(remote_dir, file_name)
 
-            # Vérifie l'existence du fichier csv dans output
-            if os.path.exists(local_path):
+                # Vérifie l'existence du fichier csv dans output
+                if not os.path.exists(local_path):
+                    logger.warning(f"⚠️ Fichier introuvable : {local_path}")
+                    failures.append(file_name)
+                    continue
+
+                if dry_run:
+                    logger.info(f"[dry-run] Upload simulé : {local_path} → {remote_path}")
+                    continue
+
                 try:
                     self.sftp.put(local_path, remote_path)
                     logger.info(f"✅ Upload réussi: {file_name} → {remote_path}")
                 except Exception as e:
                     logger.error(f"❌ Échec de l'upload {file_name} → {e}")
-            else:
-                logger.warning(f"⚠️ Fichier introuvable : {local_path}")
-        self.close()
+                    failures.append(file_name)
+        finally:
+            self.close()
+
+        if failures and strict:
+            raise RuntimeError(f"Upload SFTP incomplet, fichiers en échec : {failures}")
 
     def close(self):
         """Fermeture de la connexion SFTP."""

@@ -93,6 +93,15 @@ et `profile = '<Nom_projet>'`
 6. Export des vues <Nom_projet> vers le SFTP `/SCN_BDD/<Nom_projet>/output`.
 7. Fermeture de la connexion à la base Postgres.
 
+### 3.3 Pipeline locale quotidienne avec SFTP (cron)
+Le script [scripts/run_anais_daily.sh](scripts/run_anais_daily.sh) enchaîne, avec 3 tentatives par étape :
+1. `uv run -m pipeline.utils.input_files --input-dir input/staging --clean` (dans `anais_staging`) : téléchargement de la dernière version des fichiers d'input sur le SFTP, déchiffrement GPG (`GPG_PASSPHRASE_SIICEA`, `GPG_PASSPHRASE_SIVSS`) et écriture de `_source_filenames.json` (nom local → nom du fichier source).
+2. `uv run -m pipeline.run_local_with_sftp --env local --profile Staging` : pipeline Staging locale. La date de chaque fichier source (extraite de son nom) est historisée dans la table `input_files_date`.
+3. Copie de la base DuckDB Staging dans `anais_helios/data/staging/`.
+4. `uv run -m pipeline.run_local_with_sftp --env local --profile Helios --use-sftp` : copie des tables `table_to_copy` depuis Staging (ou chargement des csv à défaut), dbt run/test, export des vues `files_to_upload` sous la forme `<préfixe>_<YYYYMMDD>.csv` (date du fichier d'input, sinon date du jour) puis dépôt dans `remote_directory_output`. `--dry-run-upload` simule le dépôt.
+
+Variables `.env` SFTP : `SFTP_HOST`, `SFTP_PORT` (2222 par défaut), `SFTP_USERNAME`, et `SFTP_PRIVATE_KEY_PATH` (+ `SFTP_PRIVATE_KEY_PASSPHRASE`) ou `SFTP_PASSWORD`. Les anciens noms `SFTP_PRIVATE_KEY` / `SFTP_KEY_PASSPHRASE` restent acceptés.
+
 ## 4. Architecture du package
 
 ## 🏗️ Architecture du projet
@@ -102,6 +111,7 @@ et `profile = '<Nom_projet>'`
 ├── pipeline
 │   ├── __init__.py
 │   ├── main.py
+│   ├── run_local_with_sftp.py
 │   ├── database_management
 │   │   ├── database_pipeline.py
 │   │   ├── duckdb_pipeline.py
@@ -114,9 +124,13 @@ et `profile = '<Nom_projet>'`
 │       ├── csv_management.py
 │       ├── dbt_tools.py
 │       ├── __init__.py
+│       ├── input_files.py
 │       ├── load_yml.py
 │       ├── logging_management.py
+│       ├── output_filenames.py
 │       └── sftp_sync.py
+├── scripts
+│   └── run_anais_daily.sh
 ├── poetry.lock
 ├── profiles.yml
 ├── pyproject.toml
@@ -130,6 +144,8 @@ Répertoire d'orchestration de la pipeline Python.
 
 - `pyproject.toml` : Fichier contenant les dépendances et packages nécessaires pour le lancement de la pipeline.
 - `pipeline/main.py` : Programme d'exécution de la pipeline.
+- `pipeline/run_local_with_sftp.py` : Programme d'exécution de la pipeline locale avec export daté et dépôt SFTP optionnel (utilisé par le cron).
+- `scripts/run_anais_daily.sh` : Script cron de la pipeline quotidienne (Staging puis Helios).
 
 ### 5.2 Fichiers à la racine `./pipeline/database_management/`
 - `database_pipeline.py` : Réalise les actions communes pour n'importe quelle database (lecture de fichier SQL, exécution du fichier sql, export de vues, run de la pipeline...). Fonctionne en complément avec duckdb_pipeline.py et postgres_loader.py.
@@ -143,6 +159,8 @@ Répertoire d'orchestration de la pipeline Python.
 - `config.py` : Définie les paramètres de configuration liés aux logs, à la database, à l'heure d'exécution ...
 - `csv_management.py` : Réalise les actions relatives à la manipulation de fichier csv (transformation d'un .xlsx en .csv, lecture du .csv avec délimiteur personnalisé, standarisation des colonnes, conversion des types, export ...).
 - `dbt_tools.py` : Permet de lancer des commandes dbt (dbt run, dbt test et dbt deps).
+- `input_files.py` : Récupère les fichiers d'input quotidiens sur le SFTP, les déchiffre (GPG) et historise leur date dans `input_files_date`.
+- `output_filenames.py` : Génère le nom des fichiers exportés à partir de la date des fichiers d'input.
 - `load_yml.py` : Permet la lecture d'un fichier .yaml
 - `sftp_sync.py` : Réalise les actions relatives à une connexion SFTP (connexion, import, export...).
 - `logging_management.py` : Initialise la log selon l'environnement.
