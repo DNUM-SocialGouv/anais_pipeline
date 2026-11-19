@@ -2,8 +2,8 @@
 # Pipeline ANAIS quotidienne (cron) :
 #   1. Récupération + déchiffrement des fichiers d'input Staging depuis le SFTP
 #   2. Exécution de Staging (DuckDB + dbt)
-#   3. Copie de la base Staging vers Helios
-#   4. Exécution de Helios + dépôt des exports sur le SFTP
+#   3. Exécution de Helios (indépendant de Staging : téléchargement de ses propres
+#      inputs sur le SFTP, chargement dans sa base DuckDB) + dépôt des exports sur le SFTP
 # Chaque étape est relancée jusqu'à 3 fois en cas d'échec.
 
 set -Eeuo pipefail
@@ -57,12 +57,7 @@ run_with_retry uv run -m pipeline.utils.input_files --input-dir input/staging --
 cd "$STAGING_DIR"
 run_with_retry uv run -m pipeline.run_local_with_sftp --env local --profile Staging
 
-# Etape 3 : copie de la base Staging vers Helios
-mkdir -p "$HELIOS_DIR/data/staging"
-cp -f "$STAGING_DIR/data/staging/duckdb_database.duckdb" \
-      "$HELIOS_DIR/data/staging/duckdb_database.duckdb"
-
-# Etape 4 : exécution de Helios + dépôt SFTP
+# Etape 3 : exécution de Helios (téléchargement de ses propres inputs SFTP) + dépôt SFTP
 cd "$HELIOS_DIR"
 run_with_retry uv run -m pipeline.run_local_with_sftp --env local --profile Helios --use-sftp
 

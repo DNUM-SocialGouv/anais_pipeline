@@ -28,6 +28,7 @@ class DuckDBPipeline(DataBasePipeline):
         sql_folder: str = "Staging/output_sql/",
         csv_folder_input: str = "input/",
         csv_folder_output: str = "output/",
+        overwrite: bool = False,
     ):
         """
         Initialisation de la base DuckDB. Classe héritière de DataBasePipeline.
@@ -42,6 +43,9 @@ class DuckDBPipeline(DataBasePipeline):
             Répertoire des fichiers csv importés, by default "input/".
         csv_folder_output : str, optional
             Répertoire des fichiers csv exportés, by default "output/".
+        overwrite : bool, optional
+            Remplace les données des tables déjà remplies lors du chargement des csv
+            (sinon le csv est ignoré), by default False.
         """
         super().__init__(
             sql_folder=sql_folder,
@@ -51,6 +55,7 @@ class DuckDBPipeline(DataBasePipeline):
         self.db_path = db_config.get("path")
         self.schema = db_config.get("schema")
         self.typedb = db_config.get("type")
+        self.overwrite = overwrite
         self.init_duckdb()
 
     def init_duckdb(self):
@@ -201,21 +206,29 @@ class DuckDBPipeline(DataBasePipeline):
         # Vérification de la présence de la table
         row_count = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
 
-        if row_count > 0:
+        if row_count > 0 and not self.overwrite:
             logger.info(
                 f"Données déjà présentes dans {table_name}, passage du fichier CSV : {csv_file.name}"
             )
-        else:
+            return
+
+        logger.info(
+            f"🆕 Injection dans la table '{table_name}' à partir du CSV {csv_file}"
+        )
+        # Remplacement des données dans une transaction : en cas d'échec, l'ancien contenu est conservé
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            if row_count > 0:
+                logger.info(f"♻️ Remplacement des {row_count} lignes de '{table_name}'")
+                conn.execute(f"DELETE FROM {table_name}")
+            conn.execute(f"INSERT INTO {table_name} SELECT * FROM df")
+            conn.execute("COMMIT")
             logger.info(
-                f"🆕 Injection dans la table '{table_name}' à partir du CSV {csv_file}"
+                f"✅ Table '{table_name}' créée et remplie avec succès ({csv_file})"
             )
-            try:
-                conn.execute(f"INSERT INTO {table_name} SELECT * FROM df")
-                logger.info(
-                    f"✅ Table '{table_name}' créée et remplie avec succès ({csv_file})"
-                )
-            except duckdb.Error as e:
-                logger.error(f"Erreur lors du chargement de {csv_file.name}: {e}")
+        except duckdb.Error as e:
+            conn.execute("ROLLBACK")
+            logger.error(f"Erreur lors du chargement de {csv_file.name}: {e}")
 
     def list_tables(self, conn):
         """
@@ -250,33 +263,6 @@ class DuckDBPipeline(DataBasePipeline):
             WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
         """).fetchone()[0]
         return result == 0
-
-    def copy_tables_from_staging(self, staging_db_path: str, tables: dict[str, str]):
-        """
-        Copie des tables de la base DuckDB Staging vers la base courante.
-        Les tables cibles sont recréées à chaque appel pour refléter les dernières données.
-
-        Parameters
-        ----------
-        staging_db_path : str
-            Chemin de la base DuckDB Staging.
-        tables : dict[str, str]
-            Tables à copier : {nom dans Staging: nom dans la base courante}.
-        """
-        self.conn.execute(
-            f"ATTACH '{_sql_literal(staging_db_path)}' AS staging_src (READ_ONLY)"
-        )
-        try:
-            for staging_table, target_table in tables.items():
-                self.conn.execute(
-                    f"CREATE OR REPLACE TABLE {target_table} AS "
-                    f"SELECT * FROM staging_src.{staging_table}"
-                )
-                logger.info(
-                    f"✅ Table Staging '{staging_table}' copiée vers '{target_table}'."
-                )
-        finally:
-            self.conn.execute("DETACH staging_src")
 
     def export_view_to_csv(self, view_name: str, output_path: str):
         """

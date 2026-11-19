@@ -2,13 +2,18 @@
 import os
 import os.path
 import logging
+from pathlib import Path
 
 from pipeline.database_management.duckdb_pipeline import DuckDBPipeline
 from pipeline.database_management.postgres_loader import PostgreSQLLoader
 from pipeline.utils.dbt_tools import dbt_exec
 
 # === Modules ===
-from pipeline.utils.input_files import record_input_files_date
+from pipeline.utils.input_files import (
+    decrypt_gpg_files,
+    fetch_latest_inputs,
+    record_input_files_date,
+)
 from pipeline.utils.output_filenames import OutputFilenameGenerator
 from pipeline.utils.sftp_sync import SFTPSync
 
@@ -135,19 +140,18 @@ def anais_project_pipeline(
     profile: str,
     config: dict,
     db_config: dict,
-    staging_db_config: dict,
     today: str
 ):
     """
     Pipeline exécuter pour un projet (différent de Staging) sur anais.
+    Le projet est indépendant de Staging : ses fichiers d'input sont récupérés directement sur le SFTP.
     Etapes:
-        1. Connexion à la base Postgres Staging
-        2. Récupération des tables nécessaires de la base Staging -> enregistrement au format csv
-        3. Connexion à la base Postgres du projet spécifié
-        4. Création des tables et injection des données
-        5. Création des vues via DBT
-        6. Export des vues au format csv
-        7. Envoi des fichiers csv de vues sur le SFTP
+        1. Récupération des fichiers d'input 'files_to_download' depuis le SFTP
+        2. Connexion à la base Postgres du projet spécifié
+        3. Création des tables et injection des données
+        4. Création des vues via DBT
+        5. Export des vues au format csv
+        6. Envoi des fichiers csv de vues sur le SFTP
 
     Parameters
     ----------
@@ -156,13 +160,10 @@ def anais_project_pipeline(
     config : dict
         Metadata du profile (dans metadata.yml).
     db_config : dict
-        Paramètres de configuration de la base DuckDB (dans 'profiles.yml').
-    staging_db_config : dict
-        Paramètres de configuration de la base DuckDB Staging (dans 'profiles.yml').
+        Paramètres de configuration de la base Postgres (dans 'profiles.yml').
     today : str
         Date du jour (format YYYY_MM_DD), utilisée dans le nommage des fichiers exportés.
     """
-    # --- Projet ---
     # Initialisation de la config postgres
     sql_folder = config.get("create_table_directory", "output_sql/")
     csv_folder_input = config.get("local_directory_input", "input/")
@@ -208,19 +209,17 @@ def local_project_pipeline(
     profile: str,
     config: dict,
     db_config: dict,
-    staging_db_config: dict,
     today: str
 ):
     """
     Pipeline exécuter pour un projet (différent de Staging) en local.
-    Nécessite la présence des fichiers csv dans le répertoire d'input.
+    Nécessite la présence des fichiers csv dans le répertoire d'input
+    (pour les télécharger depuis le SFTP, utiliser pipeline.run_local_with_sftp).
     Etapes:
-        1. Connexion à la base DuckDB Staging
-        2. Récupération des tables nécessaires de la base Staging -> enregistrement au format csv
-        3. Connexion à la base DuckDB du projet spécifié
-        4. Création des tables et injection des données
-        5. Création des vues via DBT
-        6. Export des vues au format csv en local
+        1. Connexion à la base DuckDB du projet spécifié
+        2. Création des tables et injection des données
+        3. Création des vues via DBT
+        4. Export des vues au format csv en local
 
     Parameters
     ----------
@@ -230,8 +229,6 @@ def local_project_pipeline(
         Metadata du profile (dans metadata.yml).
     db_config : dict
         Paramètres de configuration de la base DuckDB (dans 'profiles.yml').
-    staging_db_config : dict
-        Paramètres de configuration de la base DuckDB Staging (dans 'profiles.yml').
     today : str
         Date du jour (format YYYY_MM_DD), utilisée dans le nommage des fichiers exportés.
     """
@@ -239,7 +236,6 @@ def local_project_pipeline(
     sql_folder = config.get("create_table_directory", "output_sql/")
     csv_folder_input = config.get("local_directory_input", "input/")
     csv_folder_output = config.get("local_directory_output", "output/")
-    db_path = db_config.get("path", "data/duckdb_database.duckdb")
 
     ddb_loader = DuckDBPipeline(
         db_config=db_config,
@@ -248,7 +244,7 @@ def local_project_pipeline(
         csv_folder_output=csv_folder_output,
     )
 
-    # Remplissage des tables de la base postgres
+    # Remplissage des tables de la base DuckDB
     ddb_loader.connect()
 
     if os.listdir(config["local_directory_input"]) and os.listdir(
@@ -258,8 +254,7 @@ def local_project_pipeline(
     else:
         logger.error(
             "❌ Aucun moyen de remplir la base DuckDB n'a été trouvé.\n"
-            f"- Base DuckDB Staging introuvable à : {staging_db_config['path']}\n"
-            f"- OU répertoires vides :\n"
+            f"- Répertoires vides :\n"
             f"    > .csv : {config['local_directory_input']}\n"
             f"    > .sql : {config['create_table_directory']}"
         )
@@ -284,19 +279,23 @@ def local_project_pipeline_with_sftp(
     profile: str,
     config: dict,
     db_config: dict,
-    staging_db_config: dict,
     today: str,
+    download_inputs: bool = True,
     use_sftp: bool = False,
     dry_run_upload: bool = False,
 ):
     """
-    Pipeline exécutée pour un projet (différent de Staging) en local, avec export
-    nommé selon la date des fichiers d'input et dépôt optionnel sur le SFTP.
+    Pipeline exécutée pour un projet (différent de Staging) en local, indépendante de Staging :
+    les fichiers d'input nécessaires sont récupérés directement sur le SFTP et chargés dans
+    la base DuckDB du projet. Les exports sont nommés selon la date des fichiers d'input
+    et peuvent être déposés sur le SFTP.
     Toute erreur bloquante lève une exception (code retour non nul pour les relances cron).
     Etapes:
-        1. Connexion à la base DuckDB du projet
-        2. Copie des tables 'table_to_copy' depuis la base DuckDB Staging si elle existe,
-           sinon création des tables et injection des données depuis les csv
+        1. (Optionnel) Téléchargement des fichiers 'files_to_download' depuis le SFTP vers
+           'local_directory_input', puis déchiffrement des fichiers .gpg
+        2. Création des tables ('create_table_directory') et injection des csv dans la base
+           DuckDB du projet (les données existantes sont remplacées), puis historisation de la
+           date des fichiers d'input dans 'input_files_date'
         3. Création des vues et tests via DBT
         4. Export des vues 'files_to_upload' en csv : '<préfixe>_<YYYYMMDD>.csv' pour les vues
            connues de OutputFilenameGenerator, 'sa_<csv>_<today>.csv' pour les autres
@@ -310,56 +309,72 @@ def local_project_pipeline_with_sftp(
         Metadata du profile (dans metadata.yml).
     db_config : dict
         Paramètres de configuration de la base DuckDB (dans 'profiles.yml').
-    staging_db_config : dict
-        Paramètres de configuration de la base DuckDB Staging (dans 'profiles.yml').
     today : str
         Date du jour (format YYYY_MM_DD), utilisée pour les vues sans date d'input.
+    download_inputs : bool, optional
+        Télécharge les fichiers d'input depuis le SFTP, by default True.
+        Si False, les csv déjà présents dans 'local_directory_input' sont utilisés.
     use_sftp : bool, optional
         Dépose les fichiers exportés sur le SFTP, by default False.
     dry_run_upload : bool, optional
         Simule le dépôt SFTP sans envoyer les fichiers, by default False.
     """
+    sql_folder = config.get("create_table_directory", "output_sql/")
     csv_folder_input = config.get("local_directory_input", "input/")
     csv_folder_output = config.get("local_directory_output", "output/")
-    staging_db_path = staging_db_config["path"]
+    db_path = db_config["path"]
 
+    # 1. Téléchargement des fichiers d'input depuis le SFTP
+    if download_inputs:
+        files_to_download = config.get("files_to_download")
+        if not files_to_download:
+            raise ValueError(
+                f"Aucun fichier 'files_to_download' défini pour le profil {profile} "
+                "dans metadata.yml (utiliser --skip-download pour charger les csv locaux)."
+            )
+        logger.info(
+            f"Téléchargement de {len(files_to_download)} fichier(s) d'input depuis le SFTP"
+        )
+        fetch_latest_inputs(csv_folder_input, files_to_download)
+        decrypt_gpg_files(csv_folder_input)
+    else:
+        logger.info(f"Téléchargement désactivé : utilisation des csv de {csv_folder_input}")
+
+    if not any(Path(csv_folder_input).glob("*.csv")) or not any(
+        Path(sql_folder).glob("*.sql")
+    ):
+        raise FileNotFoundError(
+            "Aucun moyen de remplir la base DuckDB n'a été trouvé, répertoires vides :\n"
+            f"    > .csv : {csv_folder_input}\n"
+            f"    > .sql : {sql_folder}"
+        )
+
+    # 2. Remplissage de la base DuckDB du projet (données remplacées à chaque exécution)
     ddb_loader = DuckDBPipeline(
         db_config=db_config,
-        sql_folder=config.get("create_table_directory", "output_sql/"),
+        sql_folder=sql_folder,
         csv_folder_input=csv_folder_input,
         csv_folder_output=csv_folder_output,
+        overwrite=True,
     )
-
-    # 1-2. Remplissage de la base DuckDB du projet
     ddb_loader.connect()
     try:
-        if os.path.isfile(staging_db_path) and config.get("table_to_copy"):
-            logger.info(f"Copie des tables depuis la base Staging {staging_db_path}")
-            ddb_loader.copy_tables_from_staging(staging_db_path, config["table_to_copy"])
-        elif os.listdir(csv_folder_input) and os.listdir(config["create_table_directory"]):
-            logger.info("Base Staging introuvable : chargement depuis les fichiers csv")
-            ddb_loader.run()
-        else:
-            raise FileNotFoundError(
-                "Aucun moyen de remplir la base DuckDB n'a été trouvé :\n"
-                f"- Base DuckDB Staging introuvable à : {staging_db_path}\n"
-                f"- OU répertoires vides :\n"
-                f"    > .csv : {csv_folder_input}\n"
-                f"    > .sql : {config['create_table_directory']}"
-            )
+        ddb_loader.run()
+        # Date des fichiers source (si récupérés depuis le SFTP)
+        record_input_files_date(ddb_loader.conn, csv_folder_input)
         duckdb_empty = ddb_loader.is_duckdb_empty()
     finally:
         ddb_loader.close()
 
     if duckdb_empty:
-        raise RuntimeError(f"Base {db_config['path']} vide après chargement")
+        raise RuntimeError(f"Base {db_path} vide après chargement")
 
     # 3. Création des vues et tests
     dbt_exec("run", profile, "local", config["models_directory"], ".")
     dbt_exec("test", profile, "local", config["models_directory"], ".")
 
     # 4. Export des vues avec les noms datés selon les fichiers d'input
-    dated_filenames = OutputFilenameGenerator(staging_db_path).generate_filenames()
+    dated_filenames = OutputFilenameGenerator(db_path).generate_filenames()
     views_to_export: dict = config["files_to_upload"]
     filenames = {
         view_name: dated_filenames.get(view_name) or f"sa_{csv_name}_{today}.csv"

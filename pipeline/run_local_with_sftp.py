@@ -5,11 +5,14 @@ Usage (depuis le répertoire du projet anais_<Nom_projet>) :
     # Staging : chargement des inputs + dbt
     uv run -m pipeline.run_local_with_sftp --env local --profile Staging
 
-    # Projet : export local uniquement
+    # Projet (indépendant de Staging) : téléchargement des inputs depuis le SFTP + export local
     uv run -m pipeline.run_local_with_sftp --env local --profile Helios
 
     # Projet : export + dépôt SFTP (ou simulation avec --dry-run-upload)
     uv run -m pipeline.run_local_with_sftp --env local --profile Helios --use-sftp
+
+    # Projet : sans téléchargement, à partir des csv déjà présents en local
+    uv run -m pipeline.run_local_with_sftp --env local --profile Helios --skip-download
 """
 
 # === Packages ===
@@ -43,6 +46,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=PROFILE_CHOICE,
         default="Helios",
         help="Profile dbt d'exécution",
+    )
+    parser.add_argument(
+        "--skip-download",
+        action="store_true",
+        help=(
+            "Projet : ne télécharge pas les fichiers 'files_to_download' depuis le SFTP "
+            "et utilise les csv déjà présents dans le répertoire d'input"
+        ),
     )
     parser.add_argument(
         "--use-sftp",
@@ -86,8 +97,8 @@ def main(argv: list[str] | None = None):
             profile=args.profile,
             config=config_var["config"],
             db_config=config_var["db_config"],
-            staging_db_config=config_var["staging_db_config"],
             today=config_var["today"],
+            download_inputs=not args.skip_download,
             use_sftp=args.use_sftp,
             dry_run_upload=args.dry_run_upload,
         )

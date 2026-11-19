@@ -162,7 +162,7 @@ def record_input_files_date(conn, input_dir: str | Path) -> int:
     Parameters
     ----------
     conn : duckdb.DuckDBPyConnection
-        Connexion à la base DuckDB Staging.
+        Connexion à la base DuckDB (Staging ou projet).
     input_dir : str | Path
         Répertoire d'input contenant '_source_filenames.json'.
 

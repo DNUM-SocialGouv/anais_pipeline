@@ -23,23 +23,23 @@ logger = logging.getLogger(__name__)
 class OutputFilenameGenerator:
     def __init__(
         self,
-        staging_db_path: str,
+        db_path: str,
         view_mapping: dict[str, tuple[str, str]] | None = None,
     ):
         """
         Génère le nom des fichiers de sortie à partir de la date des fichiers d'input,
-        stockée par la pipeline Staging dans la table 'input_files_date'.
+        stockée par la pipeline dans la table 'input_files_date' de la base DuckDB indiquée.
         Exemple : helios__sivss -> sivss_20251007.csv
 
         Parameters
         ----------
-        staging_db_path : str
-            Chemin de la base DuckDB Staging.
+        db_path : str
+            Chemin de la base DuckDB contenant la table 'input_files_date'.
         view_mapping : dict[str, tuple[str, str]] | None, optional
             {nom de la vue: (type de fichier d'input, préfixe du fichier de sortie)},
             by default DEFAULT_VIEW_MAPPING.
         """
-        self.staging_db_path = staging_db_path
+        self.db_path = db_path
         self.view_mapping = view_mapping or DEFAULT_VIEW_MAPPING
         self.file_dates: dict[str, date] | None = None  # chargé à la demande
 
@@ -52,20 +52,20 @@ class OutputFilenameGenerator:
         dict[str, date]
             {type de fichier: date extraite}. Vide si la base ou la table est absente.
         """
-        if not os.path.exists(self.staging_db_path):
-            logger.warning(f"⚠️ Base Staging introuvable : {self.staging_db_path}")
+        if not os.path.exists(self.db_path):
+            logger.warning(f"⚠️ Base DuckDB introuvable : {self.db_path}")
             return {}
 
         file_types = sorted({file_type for file_type, _ in self.view_mapping.values()})
         try:
-            with duckdb.connect(self.staging_db_path, read_only=True) as conn:
+            with duckdb.connect(self.db_path, read_only=True) as conn:
                 table_exists = conn.execute(
                     "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
                     [INPUT_FILES_DATE_TABLE],
                 ).fetchone()[0]
                 if not table_exists:
                     logger.warning(
-                        f"⚠️ Table {INPUT_FILES_DATE_TABLE} absente de la base Staging"
+                        f"⚠️ Table {INPUT_FILES_DATE_TABLE} absente de la base {self.db_path}"
                     )
                     return {}
 

@@ -75,8 +75,7 @@ et `profile = '<Nom_projet>'`
 #### Pipeline <Nom_projet> sur env 'local':
 1. Création de la base DuckDB si inexistante.
 2. Connexion à la base DuckDB.
-3. Méthode 1 : Récupération des tables d'origine nécessaires à <Nom_projet> à partir de la base staging. 
-3. Méthode 2 : Création des tables d'origine nécessaires à <Nom_projet> à partir des fichiers CREATE TABLE .sql (`output_sql/<Nom_projet>/`) -> injection des données dans les tables à partir des fichiers de données .csv (`input/<Nom_projet>/`).
+3. Création des tables d'origine nécessaires à <Nom_projet> à partir des fichiers CREATE TABLE .sql (`output_sql/<Nom_projet>/`) -> injection des données dans les tables à partir des fichiers de données .csv (`input/<Nom_projet>/`). Le projet ne dépend pas de la base Staging : avec `pipeline.run_local_with_sftp` (cf. 3.3), ces fichiers .csv sont téléchargés depuis le SFTP (`files_to_download` de `metadata.yml`).
 4. Historisation des données pour chaque table vers les tables `z<nom_de_la_table` avec indication que la date d'injection dans la colonne `date_ingestion`.
 5. Vérification de la réussite de l'injection.
 7. Fermeture de la connexion à la base DuckDB.
@@ -85,8 +84,8 @@ et `profile = '<Nom_projet>'`
 
 
 #### Pipeline <Nom_projet> sur env 'anais':
-1. Connexion à la base Postgres.
-2. Récupération des tables d'origine nécessaires à <Nom_projet> à partir de la base staging.
+1. Récupération des fichiers d'input nécessaires à <Nom_projet> (`files_to_download` de `metadata.yml`) directement depuis le SFTP (aucune dépendance à la base Staging).
+2. Connexion à la base Postgres du projet, création des tables et injection des données.
 3. Historisation des données pour chaque table vers les tables `z<nom_de_la_table` avec indication que la date d'injection dans la colonne `date_ingestion`.
 4. Exécution de la commande `run dbt` -> Création des vues relatives au projet.
 5. Export des vues <Nom_projet> vers le répertoire `output/<Nom_projet>/`.
@@ -97,8 +96,28 @@ et `profile = '<Nom_projet>'`
 Le script [scripts/run_anais_daily.sh](scripts/run_anais_daily.sh) enchaîne, avec 3 tentatives par étape :
 1. `uv run -m pipeline.utils.input_files --input-dir input/staging --clean` (dans `anais_staging`) : téléchargement de la dernière version des fichiers d'input sur le SFTP, déchiffrement GPG (`GPG_PASSPHRASE_SIICEA`, `GPG_PASSPHRASE_SIVSS`) et écriture de `_source_filenames.json` (nom local → nom du fichier source).
 2. `uv run -m pipeline.run_local_with_sftp --env local --profile Staging` : pipeline Staging locale. La date de chaque fichier source (extraite de son nom) est historisée dans la table `input_files_date`.
-3. Copie de la base DuckDB Staging dans `anais_helios/data/staging/`.
-4. `uv run -m pipeline.run_local_with_sftp --env local --profile Helios --use-sftp` : copie des tables `table_to_copy` depuis Staging (ou chargement des csv à défaut), dbt run/test, export des vues `files_to_upload` sous la forme `<préfixe>_<YYYYMMDD>.csv` (date du fichier d'input, sinon date du jour) puis dépôt dans `remote_directory_output`. `--dry-run-upload` simule le dépôt.
+3. `uv run -m pipeline.run_local_with_sftp --env local --profile Helios --use-sftp` (indépendant de Staging) :
+   - téléchargement depuis le SFTP des fichiers `files_to_download` du profil vers `local_directory_input` (+ déchiffrement GPG des `.gpg`) ;
+   - création des tables (`create_table_directory`) et chargement des csv dans la base DuckDB **du projet** (les données existantes sont remplacées), historisation de la date des fichiers dans `input_files_date` ;
+   - dbt run/test, export des vues `files_to_upload` sous la forme `<préfixe>_<YYYYMMDD>.csv` (date du fichier d'input, sinon date du jour) puis dépôt dans `remote_directory_output`.
+
+   `--dry-run-upload` simule le dépôt, `--skip-download` charge les csv déjà présents en local sans passer par le SFTP.
+
+Exemple de `metadata.yml` pour un projet :
+```yaml
+Helios:
+  create_table_directory: "output_sql/helios/"
+  local_directory_input: "input/helios/"
+  local_directory_output: "output/helios/"
+  models_directory: "dbtHelios"
+  remote_directory_output: "/SCN_BDD/HELIOS/output"
+  files_to_download:
+    - {path: "/SCN_BDD/SIVSS", keyword: "SIVSS_SCN_", file: "sa_sivss.csv.gpg", suffix: ".gpg"}
+    - {path: "/SCN_BDD/SIREC", keyword: "sirec_", file: "sa_sirec.csv", suffix: ".csv"}
+  files_to_upload:
+    helios__sivss: helios_sivss
+```
+Le nom du fichier local (sans `.gpg`/`.csv`) doit correspondre au nom d'une table définie dans un fichier CREATE TABLE de `create_table_directory`.
 
 Variables `.env` SFTP : `SFTP_HOST`, `SFTP_PORT` (2222 par défaut), `SFTP_USERNAME`, et `SFTP_PRIVATE_KEY_PATH` (+ `SFTP_PRIVATE_KEY_PASSPHRASE`) ou `SFTP_PASSWORD`. Les anciens noms `SFTP_PRIVATE_KEY` / `SFTP_KEY_PASSPHRASE` restent acceptés.
 

@@ -23,7 +23,6 @@ def main(config_var: dict):
             - profile (profile)
             - information de gestion du projet (config)
             - identifiants de la Database (db_config)
-            - identifiants de la Database Staging (staging_db_config)
     """
     # Initialisation des configurations
     logger = configure_logging(config_var["env"], console=config_var["env"] == "local")
@@ -35,7 +34,6 @@ def main(config_var: dict):
     profile = config_var["profile"]
     config = config_var["config"]
     db_config = config_var["db_config"]
-    staging_db_config = config_var["staging_db_config"]
     today = config_var["today"]
 
     # Exécution des pipelines dépendamment des paramètres d'entrées
@@ -47,13 +45,9 @@ def main(config_var: dict):
 
     elif profile in profile_choice and profile != "Staging":
         if env == "anais":
-            anais_project_pipeline(
-                profile, config, db_config, staging_db_config, today
-            )
+            anais_project_pipeline(profile, config, db_config, today)
         if env == "local":
-            local_project_pipeline(
-                profile, config, db_config, staging_db_config, today
-            )
+            local_project_pipeline(profile, config, db_config, today)
 
 
 # === Exécution ===

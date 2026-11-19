@@ -85,12 +85,10 @@ def setup_config(
 
     config = load_metadata_YAML(metadata_yml, profile, ".")
     db_config = load_metadata_YAML(profile_yml, profile, ".")["outputs"][env]
-    staging_db_config = load_metadata_YAML(profile_yml, "Staging", ".")["outputs"][env]
     today = date.strftime(date.today(), "%Y_%m_%d")
 
     config_var["config"] = config
     config_var["db_config"] = db_config
-    config_var["staging_db_config"] = staging_db_config
     config_var["today"] = today
 
     return config_var
