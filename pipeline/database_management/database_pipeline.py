@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 # Modules
 from pipeline.utils.csv_management import export_to_csv
+from pipeline.utils.output_filenames import OutputFile
 
 # === Logger du module ===
 logger = logging.getLogger(__name__)
@@ -15,9 +16,10 @@ logger = logging.getLogger(__name__)
 class DataBasePipeline:
     def __init__(
         self,
-        sql_folder: str = "Staging/output_sql/",
+        sql_folder: str = "output_sql/",
         csv_folder_input: str = "input/",
         csv_folder_output: str = "output/",
+        csv_delimiters: dict[str, str] | None = None,
     ):
         """
         Classe qui réalise les actions communes pour n'importe quel database.
@@ -34,15 +36,19 @@ class DataBasePipeline:
         Parameters
         ----------
         sql_folder : str, optional
-            Chemin des fichiers SQL Create table, by default "Staging/output_sql/"
+            Chemin des fichiers SQL Create table, by default "output_sql/"
         csv_folder_input : str, optional
             Chemine des fichiers csv en entrée, by default "input/"
         csv_folder_output : str, optional
             Chemin des fichiers csv en sortie, by default "output/"
+        csv_delimiters : dict[str, str] | None, optional
+            Délimiteurs imposés par fichier csv ({nom du csv: délimiteur}), by default None
+            (cf. pipeline.utils.csv_management.get_csv_delimiters).
         """
         self.sql_folder = sql_folder
         self.csv_folder_input = csv_folder_input
         self.csv_folder_output = csv_folder_output
+        self.csv_delimiters = csv_delimiters or {}
 
     def ensure_directories_exist(self):
         """Crée les dossiers nécessaires s'ils n'existent pas."""
@@ -173,24 +179,22 @@ class DataBasePipeline:
                         f"❌ Erreur lors de l'exécution du SQL {sql_file.name}: {e}"
                     )
 
-    def export_csv(self, views_to_export: dict, date: str):
+    def export_csv(self, output_files: list[OutputFile]):
         """
         Exporte les vues vers un format csv.
 
         Parameters
         ----------
-        views_to_export : dict
-            Liste des vues à exporter.
-        date : str
-            Date présente dans le nom des fichiers à exporter.
+        output_files : list[OutputFile]
+            Vues à exporter et nom des fichiers (cf. pipeline.utils.output_filenames).
         """
-        for table_name, csv_name in views_to_export.items():
-            if table_name:
-                export_to_csv(
-                    table_name, csv_name, self.fetch_df, self.csv_folder_output, date
-                )
-            else:
-                logger.warning("⚠️ Aucune table spécifiée")
+        for output_file in output_files:
+            export_to_csv(
+                output_file.view_name,
+                output_file.filename,
+                self.fetch_df,
+                self.csv_folder_output,
+            )
 
     def run(self):
         """

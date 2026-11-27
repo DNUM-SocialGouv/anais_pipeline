@@ -177,18 +177,24 @@ class ReadCsvWithDelimiter:
             )
 
             logger.info(
-                f"✅ Lecture réussie avec délimiteur '¤' après détection binaire : {os.path.basename(self.file_path)}"
+                f"✅ Lecture réussie avec délimiteur '{delimiter}' après détection binaire : {os.path.basename(self.file_path)}"
             )
             return df
         except Exception as e:
             logger.error(
-                f"❌ Erreur lors de la lecture de {self.file_path} avec délimiteur '¤' → {e}"
+                f"❌ Erreur lors de la lecture de {self.file_path} avec délimiteur '{delimiter}' → {e}"
             )
             raise
 
-    def read_csv_files(self) -> pd.DataFrame:
+    def read_csv_files(self, delimiter: str | None = None) -> pd.DataFrame:
         """
         Lit le csv avec le bon délimiteur.
+
+        Parameters
+        ----------
+        delimiter : str | None, optional
+            Délimiteur imposé (option 'delimiter' de files_to_download). Le fichier est alors lu
+            sans gestion des guillemets. Si None, le délimiteur est détecté automatiquement.
 
         Returns
         -------
@@ -196,8 +202,8 @@ class ReadCsvWithDelimiter:
             Dataframe du csv.
         """
         try:
-            if self.file_path.name == "sa_sivss.csv":
-                return self.read_csv_with_custom_delimiter("¤")
+            if delimiter:
+                return self.read_csv_with_custom_delimiter(delimiter)
             else:
                 return self.read_csv_resilient()
         except Exception as e:
@@ -366,7 +372,31 @@ def convert_columns_type(
     return df
 
 
-def csv_pipeline(csv_file: Path, schema_df: pd.DataFrame) -> pd.DataFrame:
+def get_csv_delimiters(files_to_download: list[dict[str, str]] | None) -> dict[str, str]:
+    """
+    Récupère les délimiteurs imposés (option 'delimiter' de files_to_download),
+    indexés par nom du fichier csv local (sans l'extension .gpg).
+
+    Parameters
+    ----------
+    files_to_download : list[dict[str, str]] | None
+        'files_to_download' de metadata.yml.
+
+    Returns
+    -------
+    dict[str, str]
+        {nom du fichier csv local: délimiteur}, ex: {'sa_sivss.csv': '¤'}.
+    """
+    return {
+        item["file"].removesuffix(".gpg"): item["delimiter"]
+        for item in files_to_download or []
+        if item.get("delimiter")
+    }
+
+
+def csv_pipeline(
+    csv_file: Path, schema_df: pd.DataFrame, delimiter: str | None = None
+) -> pd.DataFrame:
     """
     Applique la transformation d'un csv et la compare au schéma de table SQL attendu:
         - Lecture du csv avec le bon délimiter
@@ -380,6 +410,8 @@ def csv_pipeline(csv_file: Path, schema_df: pd.DataFrame) -> pd.DataFrame:
         Fichier csv à importer.
     schema_df : pd.DataFrame
         Schema de la table SQL, contenant le nom des colonnes et leur type.
+    delimiter : str | None, optional
+        Délimiteur imposé, sinon détection automatique, by default None.
 
     Returns
     -------
@@ -397,7 +429,7 @@ def csv_pipeline(csv_file: Path, schema_df: pd.DataFrame) -> pd.DataFrame:
         "TIMESTAMP": "datetime64",
     }
 
-    df = ReadCsvWithDelimiter(csv_file).read_csv_files()
+    df = ReadCsvWithDelimiter(csv_file).read_csv_files(delimiter)
     standardizer = StandardizeColnames(df)
     standardizer.standardize_column_names()
     df = standardizer.df
@@ -409,10 +441,9 @@ def csv_pipeline(csv_file: Path, schema_df: pd.DataFrame) -> pd.DataFrame:
 
 def export_to_csv(
     table_name: str,
-    csv_name: str,
+    file_name: str,
     df_fetch_func: Callable[[str], pd.DataFrame],
     output_folder: str,
-    date: str,
 ):
     """
     Exporte une table SQL vers un format csv.
@@ -422,19 +453,15 @@ def export_to_csv(
     ----------
     table_name : str
         Nom de la table SQL
-    csv_name : str
-        Nom du fichier csv en issue.
+    file_name : str
+        Nom du fichier csv exporté (cf. pipeline.utils.output_filenames).
     df_fetch_func : Callable[[str], pd.DataFrame]
         Fonction de requêtage de la table. Une fonction existe pour duckdb et une autre pour postegres.
     output_folder : str
         Répertoire d'export du fichier.
-    date : str
-        Date présente dans le nom des fichiers à exporter.
     """
     os.makedirs(output_folder, exist_ok=True)
 
-    # Nom du fichier
-    file_name = f"sa_{csv_name}_{date}.csv"
     output_path = os.path.join(output_folder, file_name)
     logger.info(f"📤 Export de '{table_name}' → {output_path}")
 

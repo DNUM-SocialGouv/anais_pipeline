@@ -11,29 +11,14 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 # === Modules ===
+from pipeline.utils.config import METADATA_YML, PROFILE_CHOICE
+from pipeline.utils.load_yml import load_metadata_YAML
 from pipeline.utils.logging_management import configure_logging
-from pipeline.utils.output_filenames import INPUT_FILES_DATE_TABLE
 from pipeline.utils.sftp_sync import SFTPSync
 
 # === Constantes ===
-DEFAULT_INPUT_DIR = "input/staging"
 SOURCE_FILENAMES_JSON = "_source_filenames.json"
-
-# Fichiers d'input quotidiens de Staging (format de SFTPSync.download_all)
-DAILY_FILES_TO_FETCH: list[dict[str, str]] = [
-    {"path": "/SCN_BDD/SIICEA/SIICEA", "keyword": "SIICEA_GROUPECIBLES_SCN_", "file": "sa_siicea_cibles.csv.gpg", "suffix": ".gpg"},
-    {"path": "/SCN_BDD/SIICEA/SIICEA", "keyword": "SIICEA_DECISIONS_SCN_", "file": "sa_siicea_decisions.csv.gpg", "suffix": ".gpg"},
-    {"path": "/SCN_BDD/SIREC", "keyword": "sirec_", "file": "sa_sirec.csv", "suffix": ".csv"},
-    {"path": "/SCN_BDD/SIVSS", "keyword": "SIVSS_SCN_", "file": "sa_sivss.csv.gpg", "suffix": ".gpg"},
-    {"path": "/SCN_BDD/SIICEA/SIICEA", "keyword": "SIICEA_MISSIONSPREV_SCN_", "file": "sa_siicea_missions_prog.csv.gpg", "suffix": ".gpg"},
-    {"path": "/SCN_BDD/SIICEA/SIICEA", "keyword": "SIICEA_MISSIONSREAL_SCN_", "file": "sa_siicea_missions_real.csv.gpg", "suffix": ".gpg"},
-]
-
-# Mot-clé dans le nom du fichier chiffré -> variable d'environnement de la passphrase GPG
-GPG_PASSPHRASE_ENV = {
-    "siicea": "GPG_PASSPHRASE_SIICEA",
-    "sivss": "GPG_PASSPHRASE_SIVSS",
-}
+INPUT_FILES_DATE_TABLE = "input_files_date"
 
 # Formats de date reconnus dans les noms de fichiers source
 DATE_PATTERNS = [
@@ -57,7 +42,7 @@ def clean_input_dir(input_dir: str | Path):
 
 
 def fetch_latest_inputs(
-    input_dir: str | Path, files_to_fetch: list[dict[str, str]] = DAILY_FILES_TO_FETCH
+    input_dir: str | Path, files_to_fetch: list[dict[str, str]]
 ) -> dict[str, str]:
     """
     Télécharge la dernière version de chaque fichier d'input depuis le SFTP
@@ -67,8 +52,8 @@ def fetch_latest_inputs(
     ----------
     input_dir : str | Path
         Répertoire local de destination.
-    files_to_fetch : list[dict[str, str]], optional
-        Fichiers à télécharger, by default DAILY_FILES_TO_FETCH.
+    files_to_fetch : list[dict[str, str]]
+        Fichiers à télécharger ('files_to_download' de metadata.yml).
 
     Returns
     -------
@@ -91,27 +76,43 @@ def fetch_latest_inputs(
     return source_filenames
 
 
-def decrypt_gpg_files(input_dir: str | Path):
+def decrypt_gpg_files(input_dir: str | Path, files_to_download: list[dict[str, str]]):
     """
-    Déchiffre chaque fichier .gpg du répertoire d'input (fichier.csv.gpg -> fichier.csv).
-    La passphrase est choisie selon le nom du fichier (cf. GPG_PASSPHRASE_ENV).
+    Déchiffre les fichiers .gpg déclarés dans 'files_to_download' (fichier.csv.gpg -> fichier.csv).
+    La passphrase est lue dans la variable d'environnement indiquée par l'option
+    'gpg_passphrase_env' du fichier. Les fichiers absents du répertoire sont ignorés.
+
+    Parameters
+    ----------
+    input_dir : str | Path
+        Répertoire contenant les fichiers téléchargés.
+    files_to_download : list[dict[str, str]]
+        'files_to_download' de metadata.yml.
 
     Raises
     ------
     ValueError
-        Si aucune passphrase ne correspond au fichier ou si elle n'est pas définie.
+        Si 'gpg_passphrase_env' n'est pas renseigné pour un fichier .gpg ou si la variable
+        d'environnement n'est pas définie.
     subprocess.CalledProcessError
         Si le déchiffrement échoue.
     """
     load_dotenv()
-    for gpg_file in sorted(Path(input_dir).glob("*.gpg")):
+    for item in files_to_download or []:
+        if not item["file"].lower().endswith(".gpg"):
+            continue
+
+        gpg_file = Path(input_dir) / item["file"]
+        if not gpg_file.exists():
+            logger.warning(f"⚠️ Fichier chiffré absent, déchiffrement ignoré : {gpg_file}")
+            continue
+
         output_file = gpg_file.with_suffix("")
-        env_name = next(
-            (env for key, env in GPG_PASSPHRASE_ENV.items() if key in gpg_file.name.lower()),
-            None,
-        )
-        if env_name is None:
-            raise ValueError(f"Aucune clé de déchiffrement connue pour {gpg_file.name}")
+        env_name = item.get("gpg_passphrase_env")
+        if not env_name:
+            raise ValueError(
+                f"Option 'gpg_passphrase_env' manquante dans files_to_download pour {item['file']}"
+            )
         passphrase = os.getenv(env_name)
         if not passphrase:
             raise ValueError(f"Variable d'environnement {env_name} non définie")
@@ -210,12 +211,23 @@ def record_input_files_date(conn, input_dir: str | Path) -> int:
 
 
 def main():
-    """Récupération quotidienne des fichiers d'input de Staging : nettoyage, téléchargement, déchiffrement."""
+    """
+    Récupération des fichiers d'input d'un profil : nettoyage, téléchargement, déchiffrement.
+    Les fichiers et le répertoire sont lus dans metadata.yml ('files_to_download', 'local_directory_input').
+    """
     parser = argparse.ArgumentParser(
-        description="Télécharge (et déchiffre) les derniers fichiers d'input Staging depuis le SFTP"
+        description="Télécharge (et déchiffre) les derniers fichiers d'input d'un profil depuis le SFTP"
     )
     parser.add_argument(
-        "--input-dir", default=DEFAULT_INPUT_DIR, help="Répertoire local de destination"
+        "--profile",
+        choices=PROFILE_CHOICE,
+        required=True,
+        help="Profil de metadata.yml dont on récupère les 'files_to_download'",
+    )
+    parser.add_argument(
+        "--input-dir",
+        default=None,
+        help="Répertoire local de destination, by default 'local_directory_input' du profil",
     )
     parser.add_argument(
         "--clean", action="store_true", help="Supprime les .csv/.gpg existants avant téléchargement"
@@ -226,13 +238,20 @@ def main():
     args = parser.parse_args()
 
     configure_logging("fetch_inputs", console=True)
-    Path(args.input_dir).mkdir(parents=True, exist_ok=True)
+    config = load_metadata_YAML(METADATA_YML, args.profile, ".")
+    files_to_download = config.get("files_to_download")
+    if not files_to_download:
+        raise ValueError(
+            f"Aucun fichier 'files_to_download' défini pour le profil {args.profile} dans {METADATA_YML}"
+        )
+    input_dir = args.input_dir or config.get("local_directory_input", "input/")
+    Path(input_dir).mkdir(parents=True, exist_ok=True)
 
     if args.clean:
-        clean_input_dir(args.input_dir)
-    fetch_latest_inputs(args.input_dir)
+        clean_input_dir(input_dir)
+    fetch_latest_inputs(input_dir, files_to_download)
     if not args.skip_decrypt:
-        decrypt_gpg_files(args.input_dir)
+        decrypt_gpg_files(input_dir, files_to_download)
     logger.info("Récupération des fichiers d'input terminée.")
 
 

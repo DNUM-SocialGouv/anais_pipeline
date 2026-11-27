@@ -13,6 +13,7 @@ from paramiko import AutoAddPolicy, SFTPAttributes, SSHClient
 from pipeline.utils.config import env_var, setup_config
 from pipeline.utils.csv_management import TransformExcel
 from pipeline.utils.logging_management import configure_logging
+from pipeline.utils.output_filenames import OutputFile
 
 # === Logger du module ===
 logger = logging.getLogger(__name__)
@@ -292,51 +293,55 @@ class SFTPSync:
 
     def upload_file_to_sftp(
         self,
-        views_to_export: dict,
+        output_files: list[OutputFile],
         output_dir: str,
-        remote_dir: str,
-        date: str | None = None,
-        generated_filenames: dict[str, str] | None = None,
         dry_run: bool = False,
         strict: bool = False,
     ):
         """
-        Exporte les vues enregistrées en csv du répertoire local au répertoire distant.
+        Exporte les vues enregistrées en csv du répertoire local au répertoire distant
+        propre à chaque fichier ('remote_dir' de files_to_upload, sinon 'remote_directory_output').
 
         Parameters
         ----------
-        views_to_export : dict
-            Vues à upload : {nom de la vue: nom du csv}.
+        output_files : list[OutputFile]
+            Fichiers à déposer (cf. pipeline.utils.output_filenames.build_output_files).
         output_dir : str
             Répertoire dans lequels trouver les fichiers csv.
-        remote_dir : str
-            Répertoire sur le SFTP où upload les fichiers.
-        date : str | None, optional
-            Date présente dans le nom des fichiers à exporter (nommage 'sa_<csv>_<date>.csv').
-        generated_filenames : dict[str, str] | None, optional
-            Noms de fichiers déjà générés par vue ({nom de la vue: nom du fichier}).
-            Prioritaire sur le nommage par défaut.
         dry_run : bool, optional
             Simule l'upload sans déposer les fichiers, by default False.
         strict : bool, optional
             Lève une erreur si au moins un fichier n'a pas pu être déposé, by default False.
+
+        Raises
+        ------
+        ValueError
+            Si aucun répertoire SFTP n'est défini pour un fichier.
         """
-        generated_filenames = generated_filenames or {}
-        file_names = [
-            generated_filenames.get(view_name) or f"sa_{csv_name}_{date}.csv"
-            for view_name, csv_name in views_to_export.items()
-        ]
+        missing_remote_dir = [f.view_name for f in output_files if not f.remote_dir]
+        if missing_remote_dir:
+            raise ValueError(
+                "Aucun répertoire SFTP ('remote_dir' ou 'remote_directory_output') "
+                f"défini pour : {missing_remote_dir}"
+            )
 
         self.connect()
         failures: list[str] = []
+        existing_dirs: dict[str, bool] = {}
         try:
-            if not self.sftp_dir_exists(remote_dir):
-                logger.error(f"❌ Répertoire SFTP inexistant : {remote_dir}")
-                if strict:
-                    raise FileNotFoundError(f"Répertoire SFTP inexistant : {remote_dir}")
-                return
+            for output_file in output_files:
+                file_name = output_file.filename
+                remote_dir = output_file.remote_dir
 
-            for file_name in file_names:
+                # Vérifie l'existence du répertoire distant (une seule fois par répertoire)
+                if remote_dir not in existing_dirs:
+                    existing_dirs[remote_dir] = self.sftp_dir_exists(remote_dir)
+                    if not existing_dirs[remote_dir]:
+                        logger.error(f"❌ Répertoire SFTP inexistant : {remote_dir}")
+                if not existing_dirs[remote_dir]:
+                    failures.append(file_name)
+                    continue
+
                 local_path = os.path.join(output_dir, file_name)
                 remote_path = posixpath.join(remote_dir, file_name)
 

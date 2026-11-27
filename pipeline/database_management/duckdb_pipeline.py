@@ -25,10 +25,11 @@ class DuckDBPipeline(DataBasePipeline):
     def __init__(
         self,
         db_config: dict,
-        sql_folder: str = "Staging/output_sql/",
+        sql_folder: str = "output_sql/",
         csv_folder_input: str = "input/",
         csv_folder_output: str = "output/",
         overwrite: bool = False,
+        csv_delimiters: dict[str, str] | None = None,
     ):
         """
         Initialisation de la base DuckDB. Classe héritière de DataBasePipeline.
@@ -38,7 +39,7 @@ class DuckDBPipeline(DataBasePipeline):
         db_config : dict
             Configuration de la base duckdb.
         sql_folder : str, optional
-            Répertoire des fichiers SQL CREATE TABLE, by default "Staging/output_sql/".
+            Répertoire des fichiers SQL CREATE TABLE, by default "output_sql/".
         csv_folder_input : str, optional
             Répertoire des fichiers csv importés, by default "input/".
         csv_folder_output : str, optional
@@ -46,11 +47,14 @@ class DuckDBPipeline(DataBasePipeline):
         overwrite : bool, optional
             Remplace les données des tables déjà remplies lors du chargement des csv
             (sinon le csv est ignoré), by default False.
+        csv_delimiters : dict[str, str] | None, optional
+            Délimiteurs imposés par fichier csv ({nom du csv: délimiteur}), by default None.
         """
         super().__init__(
             sql_folder=sql_folder,
             csv_folder_input=csv_folder_input,
             csv_folder_output=csv_folder_output,
+            csv_delimiters=csv_delimiters,
         )
         self.db_path = db_config.get("path")
         self.schema = db_config.get("schema")
@@ -201,7 +205,7 @@ class DuckDBPipeline(DataBasePipeline):
         schema_df = self.get_duckdb_schema(conn, table_name)
 
         # Chargement du csv
-        df = csv_pipeline(csv_file, schema_df)
+        df = csv_pipeline(csv_file, schema_df, self.csv_delimiters.get(csv_file.name))
 
         # Vérification de la présence de la table
         row_count = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]

@@ -40,7 +40,7 @@ def load_YAML(file_name: str, config_file_dir: str = None) -> dict:
         current_dir = Path(__file__).resolve().parent
         path = current_dir.parent / "pipeline" / file_name
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             file = yaml.safe_load(f)
             logger.info(f"Config chargée depuis {path}")
             return file
