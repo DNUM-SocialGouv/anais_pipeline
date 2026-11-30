@@ -119,18 +119,25 @@ def decrypt_gpg_files(input_dir: str | Path, files_to_download: list[dict[str, s
 
         logger.info(f"Déchiffrement : {gpg_file} → {output_file}")
         # Passphrase transmise via stdin pour ne pas apparaître dans la liste des processus
-        subprocess.run(
-            [
-                "gpg", "--batch", "--yes", "--pinentry-mode", "loopback",
-                "--passphrase-fd", "0",
-                "--output", str(output_file),
-                "--decrypt", str(gpg_file),
-            ],
-            input=passphrase,
-            text=True,
-            check=True,
-            capture_output=True,
-        )
+        try:
+            subprocess.run(
+                [
+                    "gpg", "--batch", "--yes", "--pinentry-mode", "loopback",
+                    "--passphrase-fd", "0",
+                    "--output", str(output_file),
+                    "--decrypt", str(gpg_file),
+                ],
+                input=passphrase,
+                text=True,
+                check=True,
+                capture_output=True,
+            )
+        except subprocess.CalledProcessError as e:
+            logger.error(
+                f"❌ Échec du déchiffrement de {gpg_file} (gpg code {e.returncode}) :\n"
+                f"{(e.stderr or '').strip()}"
+            )
+            raise
 
 
 def file_type_from_local_name(local_filename: str) -> str:
